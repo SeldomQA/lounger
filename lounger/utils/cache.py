@@ -20,6 +20,7 @@ import json
 import os
 import pickle
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -188,15 +189,42 @@ class DiskCache:
 
     def __init__(self, cache_path: str | None = None, ttl: float | None = None):
         """
-        :param cache_path: Directory for cache files.
+        :param cache_path: Trusted directory for pickle files. Only use a
+            custom path if untrusted users cannot modify it or its contents.
+            Defaults to ~/.lounger-diskcache.
         :param ttl: Optional TTL in seconds; a cached file older than this is
             treated as expired and the wrapped function is re-run.
         """
+        self._default_path = not cache_path
         if cache_path:
             self.cache_path = os.path.abspath(cache_path)
         else:
-            self.cache_path = os.path.join(tempfile.gettempdir(), ".diskcache")
+            self.cache_path = os.path.expanduser("~/.lounger-diskcache")
         self.ttl = ttl
+
+    def _directory_ready(self, *, create: bool) -> bool:
+        if not self._default_path:
+            if create:
+                os.makedirs(self.cache_path, mode=0o700, exist_ok=True)
+            return os.path.isdir(self.cache_path)
+
+        # Never fall back to the working directory or the old shared temp cache.
+        if not os.path.isabs(self.cache_path):
+            return False
+        try:
+            if create:
+                try:
+                    os.mkdir(self.cache_path, mode=0o700)
+                except FileExistsError:
+                    pass
+            info = os.lstat(self.cache_path)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if os.name == "posix":
+            return info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+        return not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
     def _cache_file(self, func, args, kw):
         params_uuid = uuid.uuid5(self._NAMESPACE, "-".join(map(str, (args, kw))))
@@ -224,8 +252,8 @@ class DiskCache:
             """
             wrapper
             """
-            if not os.path.exists(self.cache_path):
-                os.makedirs(self.cache_path)
+            if not self._directory_ready(create=True):
+                return func(*args, **kw)
 
             cache_file = self._cache_file(func, args, kw)
 
@@ -252,14 +280,13 @@ class DiskCache:
         :param func_name:
         :return:
         """
+        if not self._directory_ready(create=False):
+            return
         if func_name is None:
             log.info("💾 Clear all function cache")
-            if os.path.exists(self.cache_path):
-                shutil.rmtree(self.cache_path)
+            shutil.rmtree(self.cache_path)
         else:
             log.info(f"💾 Clear function cache: {func_name}")
-            if not os.path.exists(self.cache_path):
-                return
             for cache_file in os.listdir(self.cache_path):
                 if cache_file.startswith(func_name + "-"):
                     os.remove(os.path.join(self.cache_path, cache_file))

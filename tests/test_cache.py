@@ -10,6 +10,8 @@ Covers:
 - DiskCache: TTL expiry + clear.
 """
 import os
+import pickle
+import tempfile
 import threading
 import time
 
@@ -212,3 +214,63 @@ def test_disk_cache_clear(tmp_path):
     assert os.path.exists(tmp_path)
     d.clear()
     assert not os.path.exists(tmp_path)
+
+
+@pytest.fixture
+def private_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    return tmp_path
+
+
+def test_disk_cache_ignores_legacy_directory(private_home):
+    legacy = private_home / ".diskcache"
+    legacy.mkdir()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return "fresh"
+
+    old_file = DiskCache(str(legacy))._cache_file(compute, (), {})
+    with open(old_file, "wb") as f:
+        pickle.dump("untrusted", f)
+
+    disk = DiskCache()
+    assert disk(compute)() == "fresh"
+    assert DiskCache()(compute)() == "fresh"
+    assert len(calls) == 1
+    if os.name == "posix":
+        assert os.stat(disk.cache_path).st_mode & 0o077 == 0
+    disk.clear()
+    assert os.path.isfile(old_file)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+@pytest.mark.parametrize("unsafe", ["symlink", "shared", "foreign"])
+def test_disk_cache_skips_unsafe_directory(private_home, unsafe, monkeypatch):
+    disk = DiskCache()
+    target = private_home / "target"
+    target.mkdir(mode=0o700)
+    if unsafe == "symlink":
+        os.symlink(target, disk.cache_path)
+    else:
+        os.mkdir(disk.cache_path, mode=0o700)
+        if unsafe == "shared":
+            os.chmod(disk.cache_path, 0o777)
+        else:
+            other_uid = os.geteuid() + 1
+            monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+
+    def compute():
+        return "fresh"
+
+    existing = disk._cache_file(compute, (), {})
+    with open(existing, "wb") as f:
+        pickle.dump("untrusted", f)
+    assert disk(compute)() == "fresh"
+    assert disk(lambda: 42)() == 42
+    disk.clear("compute")
+    disk.clear()
+    assert os.listdir(disk.cache_path) == [os.path.basename(existing)]
