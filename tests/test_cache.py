@@ -20,13 +20,60 @@ import pytest
 from lounger.utils import cache
 from lounger.utils.cache import DiskCache
 
+pytestmark = pytest.mark.usefixtures("private_home")
 
-@pytest.fixture(autouse=True)
-def _clean_cache():
-    """Each test starts from an empty cache file."""
+
+def test_json_cache_ignores_shared_temp(private_home, monkeypatch):
+    shared = private_home / "cache_data.json"
+    shared.write_text('{"token": "legacy"}', encoding="utf-8")
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(private_home))
+    assert cache.get("token") is None
+    cache.set({"token": "fresh"})
+    assert cache.get("token") == "fresh"
+    directory = private_home / ".lounger-cache"
+    path = directory / "cache_data.json"
+    assert path.is_file()
+    if os.name == "posix":
+        assert directory.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
     cache.clear()
-    yield
-    cache.clear()
+    assert shared.read_text(encoding="utf-8") == '{"token": "legacy"}'
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions and links")
+@pytest.mark.parametrize("unsafe", ["dir_link", "file_link", "hard_link", "shared_dir", "shared_file", "foreign"])
+def test_json_cache_rejects_unsafe_storage(private_home, unsafe, monkeypatch):
+    directory = private_home / ".lounger-cache"
+    target = private_home / "target"
+    target.mkdir(mode=0o700)
+    if unsafe == "dir_link":
+        directory.symlink_to(target)
+    else:
+        directory.mkdir(mode=0o700)
+    path = directory / "cache_data.json"
+    original = target / "original"
+    original.write_text('{"token": "untrusted"}', encoding="utf-8")
+    original.chmod(0o600)
+    if unsafe == "file_link":
+        path.symlink_to(original)
+    elif unsafe == "hard_link":
+        path.hardlink_to(original)
+    else:
+        original.rename(path)
+    if unsafe == "shared_dir":
+        directory.chmod(0o755)
+    elif unsafe == "shared_file":
+        path.chmod(0o644)
+    elif unsafe == "foreign":
+        other_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+
+    assert cache.get("token") is None
+    with pytest.raises(PermissionError):
+        cache.set({"token": "fresh"})
+    with pytest.raises(PermissionError):
+        cache.clear()
+    assert path.read_text(encoding="utf-8") == '{"token": "untrusted"}'
 
 
 # ── legacy behavior (backward compatible) ─────────────────────────────────
@@ -216,15 +263,8 @@ def test_disk_cache_clear(tmp_path):
     assert not os.path.exists(tmp_path)
 
 
-@pytest.fixture
-def private_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    return tmp_path
-
-
-def test_disk_cache_ignores_legacy_directory(private_home):
+def test_disk_cache_ignores_legacy_directory(private_home, monkeypatch):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(private_home))
     legacy = private_home / ".diskcache"
     legacy.mkdir()
     calls = []

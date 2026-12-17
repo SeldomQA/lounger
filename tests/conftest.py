@@ -35,6 +35,13 @@ STATIC_ROOT = REPO_ROOT / "lounger" / "web_runner" / "static"
 _counter = itertools.count()
 
 
+@pytest.fixture
+def private_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    return tmp_path
+
+
 def _usable_parent() -> Path:
     """Return a directory that supports create + list + write + delete."""
     try:

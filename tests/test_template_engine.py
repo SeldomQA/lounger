@@ -16,12 +16,11 @@ from lounger.utils import cache
 
 
 @pytest.fixture(autouse=True)
-def _clean_registry():
+def _clean_registry(private_home):
     """Keep the template registry and cache isolated per test."""
     clear_template_funcs()
     yield
     clear_template_funcs()
-    cache.clear()
 
 
 @pytest.fixture

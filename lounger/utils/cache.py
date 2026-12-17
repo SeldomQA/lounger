@@ -4,7 +4,7 @@ lounger cache — disk JSON cache, memory LRU cache and disk-pickle decorator.
 Semantics (docs/development_plan.md §3.10):
 
 - The disk cache is a single JSON file shared across test processes
-  (``tempfile.gettempdir()/cache_data.json`` by default). Because tests run
+  (``~/.lounger-cache/cache_data.json`` by default). Because tests run
   in (possibly) separate processes, **cached values survive between runs**;
   call ``cache.clear()`` between tests that must not share state.
 - Optional TTL: ``cache.set({"k": v}, ttl=60)`` expires the value after 60s
@@ -21,7 +21,6 @@ import os
 import pickle
 import shutil
 import stat
-import tempfile
 import threading
 import time
 import uuid
@@ -30,11 +29,19 @@ from functools import wraps as func_wraps
 
 from pytest_req.log import log
 
-DATA_PATH = os.path.join(tempfile.gettempdir(), "cache_data.json")
-
 #: Marker keys used to wrap values with an expiry timestamp.
 _VALUE_KEY = "__v__"
 _EXPIRES_KEY = "__exp__"
+
+
+def _is_private(info: os.stat_result) -> bool:
+    if os.name == "posix":
+        return info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+    return not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _open_private(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
 
 class Cache:
@@ -44,11 +51,29 @@ class Cache:
 
     _lock = threading.Lock()  # 类级别锁，保证进程内线程安全
 
-    def __init__(self):
-        is_exist = os.path.isfile(DATA_PATH)
-        if is_exist is False:
-            with open(DATA_PATH, "w", encoding="utf-8") as json_file:
-                json.dump({}, json_file)
+    @staticmethod
+    def _data_path(*, create: bool) -> str:
+        """Use only a private directory under the user's home, never shared temp."""
+        directory = os.path.expanduser("~/.lounger-cache")
+        if not os.path.isabs(directory):
+            raise PermissionError("Cannot resolve a private cache directory")
+        if create:
+            try:
+                os.mkdir(directory, mode=0o700)
+            except FileExistsError:
+                pass
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or not _is_private(info):
+            raise PermissionError(f"Unsafe cache directory: {directory}")
+
+        path = os.path.join(directory, "cache_data.json")
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return path
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _is_private(info):
+            raise PermissionError(f"Unsafe cache file: {path}")
+        return path
 
     @staticmethod
     def _wrap(value, ttl):
@@ -86,7 +111,7 @@ class Cache:
     def _read_all():
         """Read the whole cache file (dict)."""
         try:
-            with open(DATA_PATH, "r", encoding="utf-8") as f:
+            with open(Cache._data_path(create=False), "r", encoding="utf-8", opener=_open_private) as f:
                 data = json.load(f)
                 if isinstance(data, dict):
                     return data
@@ -96,7 +121,7 @@ class Cache:
 
     @staticmethod
     def _write_all(data: dict) -> None:
-        with open(DATA_PATH, "w", encoding="utf-8") as f:
+        with open(Cache._data_path(create=True), "w", encoding="utf-8", opener=_open_private) as f:
             json.dump(data, f, ensure_ascii=False)
 
     @classmethod
@@ -222,9 +247,7 @@ class DiskCache:
             return False
         if not stat.S_ISDIR(info.st_mode):
             return False
-        if os.name == "posix":
-            return info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
-        return not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return _is_private(info)
 
     def _cache_file(self, func, args, kw):
         params_uuid = uuid.uuid5(self._NAMESPACE, "-".join(map(str, (args, kw))))
