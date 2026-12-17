@@ -314,3 +314,43 @@ def test_disk_cache_skips_unsafe_directory(private_home, unsafe, monkeypatch):
     disk.clear("compute")
     disk.clear()
     assert os.listdir(disk.cache_path) == [os.path.basename(existing)]
+
+
+def test_cache_logs_omit_sensitive_data(monkeypatch):
+    from lounger.utils.cache import log
+
+    messages = []
+    for level in ("info", "debug", "warning"):
+        monkeypatch.setattr(log, level, lambda message: messages.append(str(message)))
+
+    cache.set({"token": "secret-initial"})
+    cache.set({"token": "secret-updated", "headers": {"Authorization": "Bearer secret-header"}})
+    assert cache.get("token") == "secret-updated"
+    assert cache.get()["headers"]["Authorization"] == "Bearer secret-header"
+    cache.set({"secret-key": "value"})
+    cache.clear("secret-key")
+    assert messages
+    assert "secret-" not in "\n".join(messages)
+
+
+@pytest.mark.parametrize("operation", ["load", "dump"])
+def test_disk_cache_warning_omits_exception_data(monkeypatch, operation):
+    from lounger.utils.cache import log
+
+    warnings = []
+    monkeypatch.setattr(log, "warning", lambda message: warnings.append(str(message)))
+
+    @DiskCache()
+    def compute():
+        return "secret-value"
+
+    def fail(*args):
+        raise ValueError("secret-value")
+
+    if operation == "load":
+        compute()
+        warnings.clear()
+    monkeypatch.setattr(pickle, operation, fail)
+    assert compute() == "secret-value"
+    assert any("ValueError" in message for message in warnings)
+    assert "secret-value" not in "\n".join(warnings)

@@ -142,7 +142,7 @@ class Cache:
             save_data = cls._read_all()
             if key in save_data:
                 del save_data[key]
-                log.info(f"💾 Clear cache data: {key}")
+                log.info("💾 Cleared cache entry")
                 cls._write_all(save_data)
 
     @classmethod
@@ -156,12 +156,13 @@ class Cache:
         """
         with cls._lock:
             save_data = cls._read_all()
+            # Both keys and values may contain credentials.
             for key, value in data.items():
                 stored_key = cls._key(key, namespace)
                 if stored_key not in save_data:
-                    log.info(f"💾 Set cache data: {key} = {value}")
+                    log.info("💾 Set cache entry")
                 else:
-                    log.info(f"💾 Update cache data: {key} = {value}")
+                    log.info("💾 Update cache entry")
                 save_data[stored_key] = cls._wrap(value, ttl)
 
             cls._write_all(save_data)
@@ -184,7 +185,7 @@ class Cache:
                     for key, entry in save_data.items()
                     if cls._unwrap(entry) is not None
                 }
-                log.debug(f"💾 Get all cache data: {view}")
+                log.debug(f"💾 Read {len(view)} cache entries")
                 return view
 
             key = cls._key(name, namespace)
@@ -192,7 +193,7 @@ class Cache:
             if value is not None:
                 # DEBUG: get() is a hot path (e.g. default_headers per request);
                 # avoid INFO noise (docs/development_plan.md P2 logging)
-                log.debug(f"💾 Get cache data: {name} = {value}")
+                log.debug("💾 Cache hit")
             return value
 
 
@@ -284,15 +285,15 @@ class DiskCache:
                 if self._is_fresh(cache_file):
                     with open(cache_file, 'rb') as f:
                         return pickle.load(f)
-            except BaseException as msg:
-                log.warning(msg)
+            except BaseException as exc:
+                log.warning(f"Disk cache read failed ({type(exc).__name__})")
 
             val = func(*args, **kw)
             try:
                 with open(cache_file, 'wb') as f:
                     pickle.dump(val, f)
-            except BaseException as msg:
-                log.warning(msg)
+            except BaseException as exc:
+                log.warning(f"Disk cache write failed ({type(exc).__name__})")
             return val
 
         return wrapper
