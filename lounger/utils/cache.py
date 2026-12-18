@@ -19,7 +19,7 @@ Semantics (docs/development_plan.md §3.10):
 import json
 import os
 import pickle
-import shutil
+import re
 import stat
 import threading
 import time
@@ -212,6 +212,10 @@ class DiskCache:
     """
 
     _NAMESPACE = uuid.UUID("c875fb30-a8a8-402d-a796-225a6b065cad")
+    # Match the exact UUIDv5 filename format produced by _cache_file.
+    _CACHE_NAME = re.compile(
+        r"(?P<func>.+)-[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.cache"
+    )
 
     def __init__(self, cache_path: str | None = None, ttl: float | None = None):
         """
@@ -299,21 +303,23 @@ class DiskCache:
         return wrapper
 
     def clear(self, func_name: str | None = None) -> None:
-        """
-        clear function cache
-        :param func_name:
-        :return:
-        """
+        """Remove matching cache files only, preserving the directory and its other contents."""
         if not self._directory_ready(create=False):
             return
         if func_name is None:
             log.info("💾 Clear all function cache")
-            shutil.rmtree(self.cache_path)
         else:
             log.info(f"💾 Clear function cache: {func_name}")
-            for cache_file in os.listdir(self.cache_path):
-                if cache_file.startswith(func_name + "-"):
-                    os.remove(os.path.join(self.cache_path, cache_file))
+        with os.scandir(self.cache_path) as entries:
+            for entry in entries:
+                match = self._CACHE_NAME.fullmatch(entry.name)
+                if not match or (func_name is not None and match["func"] != func_name):
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass  # Another process already cleared this entry.
 
 
 disk_cache = DiskCache

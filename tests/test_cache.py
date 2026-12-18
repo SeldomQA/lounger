@@ -250,17 +250,64 @@ def test_disk_cache_without_ttl_caches_forever(tmp_path):
     assert calls["n"] == 1
 
 
-def test_disk_cache_clear(tmp_path):
+@pytest.mark.parametrize("func_name", [None, "compute"])
+def test_disk_cache_clear(tmp_path, func_name):
     d = DiskCache(cache_path=str(tmp_path))
 
     @d
     def compute(x):
         return x
 
+    def compute_more(x):
+        return x
+
+    compute_more.__name__ = "compute-more"
     compute(1)
-    assert os.path.exists(tmp_path)
-    d.clear()
-    assert not os.path.exists(tmp_path)
+    compute(2)
+    cached = list(tmp_path.glob("compute-*.cache"))
+    assert len(cached) == 2
+    d(compute_more)(1)
+    other = next(tmp_path.glob("compute-more-*.cache"))
+    files = [
+        "notes.txt",
+        "compute-report.csv",
+        "compute-notes.cache",
+        "compute-12345678-1234-4123-8123-123456789abc.cache",
+    ]
+    for name in files:
+        (tmp_path / name).write_text("keep")
+    nested = tmp_path / "compute-archive"
+    nested.mkdir()
+    backup = nested / cached[0].name
+    backup.write_text("backup")
+
+    d.clear(func_name)
+    d.clear(func_name)
+    assert tmp_path.is_dir()
+    assert all(not path.exists() for path in cached)
+    assert other.exists() == (func_name is not None)
+    assert all((tmp_path / name).read_text() == "keep" for name in files)
+    assert backup.read_text() == "backup"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink permissions")
+def test_disk_cache_clear_skips_links_and_directories(tmp_path):
+    disk = DiskCache(str(tmp_path))
+
+    def compute(x):
+        return x
+
+    target = tmp_path / "notes"
+    target.write_text("keep")
+    link = disk._cache_file(compute, (1,), {})
+    directory = disk._cache_file(compute, (2,), {})
+    os.symlink(target, link)
+    os.mkdir(directory)
+    disk.clear("compute")
+    disk.clear()
+    assert os.path.islink(link)
+    assert os.path.isdir(directory)
+    assert target.read_text() == "keep"
 
 
 def test_disk_cache_ignores_legacy_directory(private_home, monkeypatch):
