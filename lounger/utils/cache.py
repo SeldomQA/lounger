@@ -12,20 +12,22 @@ Semantics (docs/development_plan.md §3.10):
 - Optional namespace: ``cache.set({"k": v}, namespace="myproject")`` stores
   under ``myproject:k``; ``get("k", namespace="myproject")`` reads it. The
   default (``namespace=None``) keeps the legacy flat behavior.
-- All mutations are guarded by a module-level lock; reads/writes are
-  thread-safe within a process (cross-process safety relies on the lock in
-  each process + atomic-ish whole-file rewrite).
+- A separate file lock serializes each set/clear across processes. Atomic
+  replacement lets readers see a complete snapshot.
 """
 import json
 import os
 import pickle
 import re
 import stat
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from functools import wraps as func_wraps
+from pathlib import Path
 
 from pytest_req.log import log
 
@@ -52,7 +54,7 @@ class Cache:
     _lock = threading.Lock()  # 类级别锁，保证进程内线程安全
 
     @staticmethod
-    def _data_path(*, create: bool) -> str:
+    def _data_path(*, create: bool, filename: str = "cache_data.json") -> str:
         """Use only a private directory under the user's home, never shared temp."""
         directory = os.path.expanduser("~/.lounger-cache")
         if not os.path.isabs(directory):
@@ -66,7 +68,7 @@ class Cache:
         if not stat.S_ISDIR(info.st_mode) or not _is_private(info):
             raise PermissionError(f"Unsafe cache directory: {directory}")
 
-        path = os.path.join(directory, "cache_data.json")
+        path = os.path.join(directory, filename)
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -74,6 +76,27 @@ class Cache:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _is_private(info):
             raise PermissionError(f"Unsafe cache file: {path}")
         return path
+
+    @classmethod
+    @contextmanager
+    def _process_lock(cls):
+        # Keep this file in place: os.replace changes the JSON file's identity.
+        path = cls._data_path(create=True, filename="cache_data.lock")
+        with open(path, "a+b", opener=_open_private) as handle:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                yield  # Closing the handle releases flock, including on errors.
 
     @staticmethod
     def _wrap(value, ttl):
@@ -115,14 +138,25 @@ class Cache:
                 data = json.load(f)
                 if isinstance(data, dict):
                     return data
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             pass
         return {}
 
     @staticmethod
     def _write_all(data: dict) -> None:
-        with open(Cache._data_path(create=True), "w", encoding="utf-8", opener=_open_private) as f:
-            json.dump(data, f, ensure_ascii=False)
+        """Publish only a complete, successfully closed JSON file."""
+        path = Cache._data_path(create=True)
+        directory = os.path.dirname(path)
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temp:
+                pending = Path(temp.name)
+                json.dump(data, temp, ensure_ascii=False)
+            os.replace(pending, path)
+            pending = None
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     @classmethod
     def clear(cls, name: str | None = None, namespace: str | None = None) -> None:
@@ -132,7 +166,7 @@ class Cache:
         :param name: Key to clear; ``None`` clears everything.
         :param namespace: Optional namespace prefix.
         """
-        with cls._lock:
+        with cls._lock, cls._process_lock():
             if name is None:
                 cls._write_all({})
                 log.info("💾 Clear all cache data.")
@@ -154,7 +188,7 @@ class Cache:
         :param ttl: Optional TTL in seconds; the value expires after that.
         :param namespace: Optional namespace prefix (``<namespace>:<key>``).
         """
-        with cls._lock:
+        with cls._lock, cls._process_lock():
             save_data = cls._read_all()
             # Both keys and values may contain credentials.
             for key, value in data.items():
@@ -177,7 +211,12 @@ class Cache:
         :return: The stored value, or None if missing/expired.
         """
         with cls._lock:
-            save_data = cls._read_all()
+            # Windows readers must close the file before another process replaces it.
+            try:
+                with cls._process_lock() if os.name == "nt" else nullcontext():
+                    save_data = cls._read_all()
+            except OSError:
+                save_data = {}
             if name is None:
                 # unwrap every entry (drop expired ones) for a clean view
                 view = {

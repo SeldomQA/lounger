@@ -9,6 +9,7 @@ Covers:
 - concurrency: concurrent set/get from multiple threads does not lose data;
 - DiskCache: TTL expiry + clear.
 """
+import multiprocessing
 import os
 import pickle
 import tempfile
@@ -38,6 +39,31 @@ def test_json_cache_ignores_shared_temp(private_home, monkeypatch):
         assert path.stat().st_mode & 0o777 == 0o600
     cache.clear()
     assert shared.read_text(encoding="utf-8") == '{"token": "legacy"}'
+
+
+@pytest.mark.parametrize("failure", ["serialization", "replace"])
+def test_failed_json_write_preserves_cache(private_home, monkeypatch, failure):
+    cache.set({"before": 42})
+    path = private_home / ".lounger-cache" / "cache_data.json"
+    original = path.read_bytes()
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    if failure == "serialization":
+        with pytest.raises(TypeError):
+            cache.set({"before": 0, "invalid": object()})
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_replace)
+            with pytest.raises(OSError, match="replace failed"):
+                cache.clear()
+
+    assert path.read_bytes() == original
+    assert cache.get() == {"before": 42}
+    assert set(path.parent.iterdir()) == {path, path.with_suffix(".lock")}
+    cache.set({"after": "成功"})
+    assert cache.get() == {"before": 42, "after": "成功"}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions and links")
@@ -159,6 +185,49 @@ def test_flat_and_namespaced_keys_coexist():
 
 
 # ── concurrency ───────────────────────────────────────────────────────────
+
+def _update_cache(worker, barrier, rounds):
+    for i in range(rounds):
+        barrier.wait(timeout=15)
+        if worker == 0:
+            cache.clear(f"remove_{i}")
+        else:
+            cache.set({f"worker_{worker}_{i}": i})
+
+
+def test_concurrent_processes_preserve_updates_and_deletions():
+    rounds = 10
+    cache.set({f"remove_{i}": i for i in range(rounds)})
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(3)
+    workers = [ctx.Process(target=_update_cache, args=(n, barrier, rounds)) for n in range(3)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+
+    assert cache.get() == {f"worker_{n}_{i}": i for n in (1, 2) for i in range(rounds)}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX lock file permissions")
+def test_unsafe_process_lock_prevents_unlocked_updates(private_home):
+    cache.set({"existing": 1})
+    lock = private_home / ".lounger-cache" / "cache_data.lock"
+    assert lock.stat().st_mode & 0o777 == 0o600
+    lock.chmod(0o666)
+    with pytest.raises(PermissionError):
+        cache.set({"new": 2})
+    with pytest.raises(PermissionError):
+        cache.clear()
+    assert cache.get() == {"existing": 1}
+
 
 def test_concurrent_set_does_not_lose_data():
     n_threads = 8
