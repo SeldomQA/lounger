@@ -28,6 +28,7 @@ from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from functools import wraps as func_wraps
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from pytest_req.log import log
 
@@ -248,9 +249,13 @@ def memory_cache(maxsize=None, typed=False):
 class DiskCache:
     """
     Cache data to disk decorator.
+
+    Entries are scoped to the working directory and function definition.
+    Closures reuse results only for the lifetime of that function instance.
     """
 
     _NAMESPACE = uuid.UUID("c875fb30-a8a8-402d-a796-225a6b065cad")
+    _closure_ids: WeakKeyDictionary = WeakKeyDictionary()
     # Match the exact UUIDv5 filename format produced by _cache_file.
     _CACHE_NAME = re.compile(
         r"(?P<func>.+)-[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.cache"
@@ -294,8 +299,20 @@ class DiskCache:
         return _is_private(info)
 
     def _cache_file(self, func, args, kw):
-        params_uuid = uuid.uuid5(self._NAMESPACE, "-".join(map(str, (args, kw))))
-        key = '{}-{}.cache'.format(func.__name__, str(params_uuid))
+        code = getattr(func, "__code__", None)
+        location = (os.path.realpath(code.co_filename), code.co_firstlineno) if code else None
+        closure_id = None
+        if getattr(func, "__closure__", None):
+            # Captured values can mutate during a call. Identify the closure
+            # itself without retaining it or serializing its captured state.
+            closure_id = self._closure_ids.get(func)
+            if closure_id is None:
+                closure_id = self._closure_ids.setdefault(func, uuid.uuid4())
+        module = getattr(func, "__module__", None)
+        qualname = getattr(func, "__qualname__", func.__name__)
+        identity = (os.getcwd(), module, qualname, location, closure_id)
+        params_uuid = uuid.uuid5(self._NAMESPACE, repr((identity, args, kw)))
+        key = f"{func.__name__}-{params_uuid}.cache"
         return os.path.join(self.cache_path, key)
 
     def _is_fresh(self, cache_file) -> bool:

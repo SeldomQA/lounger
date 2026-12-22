@@ -15,6 +15,7 @@ import pickle
 import tempfile
 import threading
 import time
+from types import FunctionType
 
 import pytest
 
@@ -317,6 +318,50 @@ def test_disk_cache_without_ttl_caches_forever(tmp_path):
     compute(1)
     compute(1)
     assert calls["n"] == 1
+
+
+@pytest.mark.parametrize("difference", ["module", "qualname", "source", "line", "project"])
+def test_disk_cache_separates_same_name_functions(tmp_path, monkeypatch, difference):
+    disk = DiskCache(str(tmp_path))
+
+    def compute():
+        return __name__
+
+    def make(label):
+        code = compute.__code__
+        if difference == "source":
+            code = code.replace(co_filename=str(tmp_path / label / "helpers.py"))
+        if difference == "line" and label == "second":
+            code = code.replace(co_firstlineno=code.co_firstlineno + 1)
+        func = FunctionType(code, {"__name__": label})
+        func.__module__ = label if difference == "module" else "helpers"
+        func.__qualname__ = f"{label}.compute" if difference == "qualname" else "compute"
+        return disk(func)
+
+    assert make("first")() == "first"
+    if difference == "project":
+        monkeypatch.chdir(tmp_path)
+    assert make("second")() == "second"
+    assert len(list(tmp_path.glob("compute-*.cache"))) == 2
+    disk.clear("compute")
+    assert not list(tmp_path.glob("compute-*.cache"))
+
+
+def test_disk_cache_separates_closures_and_reuses_each_result(tmp_path):
+    disk = DiskCache(str(tmp_path))
+    calls = []
+
+    def make(value):
+        @disk
+        def compute():
+            calls.append(value)
+            return value
+
+        return compute
+
+    first, second = make(1), make(2)
+    assert [first(), second(), first(), second()] == [1, 2, 1, 2]
+    assert calls == [1, 2]
 
 
 @pytest.mark.parametrize("func_name", [None, "compute"])
