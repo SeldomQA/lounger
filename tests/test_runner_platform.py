@@ -1,7 +1,9 @@
 """Durable runner contracts, failure handling and real pytest execution."""
 
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +46,7 @@ def test_definition_validation():
     assert validate_definition(request(["x", "x"]))["selection"]["nodeids"] == ["x"]
 
 
-def test_project_lock_across_data_directories(tmp_path):
+def test_project_lock_across_data_directories(tmp_path, private_home):
     one = ProjectLock(ProjectContext.create(str(tmp_path))).acquire()
     try:
         with pytest.raises(RuntimeError):
@@ -53,6 +55,55 @@ def test_project_lock_across_data_directories(tmp_path):
         one.close()
     two = ProjectLock(ProjectContext.create(str(tmp_path))).acquire()
     two.close()
+
+
+def test_project_lock_ignores_shared_temp(private_home, monkeypatch):
+    shared = private_home / "lounger-locks"
+    shared.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(private_home))
+    lock = ProjectLock(ProjectContext.create(str(private_home))).acquire()
+    try:
+        assert lock.path.parent == private_home / ".lounger-locks"
+        assert not list(shared.iterdir())
+        if os.name == "posix":
+            assert lock.path.parent.stat().st_mode & 0o777 == 0o700
+            assert lock.path.stat().st_mode & 0o777 == 0o600
+    finally:
+        lock.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership, permissions and links")
+@pytest.mark.parametrize("unsafe", ["dir_link", "shared_dir", "foreign_dir", "file_link", "hard_link", "shared_file", "fifo"])
+def test_project_lock_rejects_unsafe_paths(private_home, monkeypatch, unsafe):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(private_home))
+    lock = ProjectLock(ProjectContext.create(str(private_home)))
+    directory = lock.path.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    target = private_home / "target"
+    target.write_text("keep")
+    target.chmod(0o600)
+    if unsafe == "dir_link":
+        directory.rmdir()
+        directory.symlink_to(private_home, target_is_directory=True)
+    elif unsafe == "shared_dir":
+        directory.chmod(0o755)
+    elif unsafe == "foreign_dir":
+        other_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+    elif unsafe == "file_link":
+        lock.path.symlink_to(target)
+    elif unsafe == "hard_link":
+        lock.path.hardlink_to(target)
+    elif unsafe == "shared_file":
+        lock.path.touch()
+        lock.path.chmod(0o644)
+    else:
+        os.mkfifo(lock.path, mode=0o600)
+
+    with pytest.raises(PermissionError):
+        lock.acquire()
+    assert lock.handle is None
+    assert target.read_text() == "keep"
 
 
 def test_schema_rejects_future_version(tmp_path):
