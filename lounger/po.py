@@ -1,38 +1,26 @@
 import pathlib
-import sys
 from typing import (
     TYPE_CHECKING,
     Any,
     Dict,
     List,
+    Literal,
     Optional,
     Pattern,
     Union,
 )
 
-from playwright._impl._api_structures import (
-    FilePayload,
-    FloatRect,
-    Position,
-)
-from playwright._impl._element_handle import ElementHandle
-from playwright._impl._helper import (
-    KeyboardModifier,
-    MouseButton,
-    locals_to_params,
-)
-from playwright._impl._js_handle import Serializable
+from playwright.sync_api import ElementHandle, FilePayload, FloatRect, Position
 
 from lounger.config import Lounger
 from lounger.log import log
 
-if sys.version_info >= (3, 8):  # pragma: no cover
-    from typing import Literal
-else:  # pragma: no cover
-    from typing_extensions import Literal
-
 if TYPE_CHECKING:  # pragma: no cover
     from playwright.sync_api import FrameLocator, JSHandle, Page
+
+KeyboardModifier = Literal["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]
+MouseButton = Literal["left", "middle", "right"]
+Serializable = Any
 
 
 class BasePage(object):
@@ -515,7 +503,6 @@ class Locator:
         :return:
         """
         Lounger.action = "evaluate_all()"
-        params = locals_to_params(locals())
         return self.find.evaluate_all(
             expression=expression,
             arg=arg

@@ -116,6 +116,7 @@ def test_getattr_unknown_attribute_raises(loc):
         ("press", ("Enter",), {"delay": None, "timeout": None, "no_wait_after": None}),
         ("hover", (), {"timeout": None, "force": None, "trial": None}),
         ("count", (), {}),
+        ("evaluate_all", ("items => items.length", 0), {"expression": "items => items.length", "arg": 0}),
         ("inner_text", (), {"timeout": None}),
         ("is_visible", (), {"timeout": None}),
         ("select_option", (), {"timeout": None, "no_wait_after": None, "force": None}),
