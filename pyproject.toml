@@ -12,6 +12,13 @@ authors = [
 ]
 
 requires-python = ">=3.10, <4.0"
+classifiers = [
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 
 # 核心依赖：pytest 插件 + yaml + click（3.11 收敛后主依赖只保留核心）
 # DB / AI / Playwright 全部下沉到 [project.optional-dependencies] extras
@@ -35,7 +42,7 @@ dev = [
     "mypy",
     "pre-commit",
     "playwright",
-    "pytest-playwright>=0.8.0,<0.9.0",
+    "pytest-playwright>=0.8.0,<0.11.0",
 ]
 db-mysql = ["PyMySQL>=1.1.1,<2.0.0"]
 db-mssql = ["pymssql>=2.2"]
@@ -75,8 +82,7 @@ check_untyped_defs = true
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
-# po.py 依赖 playwright 私有 _impl 类型且大量动态 action 赋值（3.9 已用
-# __getattr__ 治理），mypy 无法完整建模——整体跳过类型检查
+# po.py 通过 __getattr__ 动态转发 Playwright 操作，mypy 无法完整建模。
 module = "lounger.po"
 ignore_errors = true
 
