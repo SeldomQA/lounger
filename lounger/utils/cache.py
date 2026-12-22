@@ -20,6 +20,7 @@ import os
 import pickle
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -84,7 +85,7 @@ class Cache:
         # Keep this file in place: os.replace changes the JSON file's identity.
         path = cls._data_path(create=True, filename="cache_data.lock")
         with open(path, "a+b", opener=_open_private) as handle:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 handle.seek(0)
@@ -214,7 +215,7 @@ class Cache:
         with cls._lock:
             # Windows readers must close the file before another process replaces it.
             try:
-                with cls._process_lock() if os.name == "nt" else nullcontext():
+                with cls._process_lock() if sys.platform == "win32" else nullcontext():
                     save_data = cls._read_all()
             except OSError:
                 save_data = {}
